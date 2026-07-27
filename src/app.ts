@@ -128,11 +128,14 @@ export const app = new Elysia()
       });
       return visible.map((r) => {
         const m = r.message as StoredMessageDict;
+        const kwargs = m.additional_kwargs ?? {};
         return {
           id: r.id,
           type: m.type,
           content: m.content,
-          audioUrl: (m.additional_kwargs?.audio_url as string | undefined) ?? null,
+          audioUrl: (kwargs.audio_url as string | undefined) ?? null,
+          intent: (kwargs.intent as string | undefined) ?? null,
+          emergency: kwargs.emergency ?? null,
           createdAt: r.createdAt,
         };
       });
@@ -158,7 +161,12 @@ export const app = new Elysia()
         text: body.message,
         responseMode: body.response_mode,
       });
-      return { content: result.content, audio_url: result.audioUrl };
+      return {
+        content: result.content,
+        audio_url: result.audioUrl,
+        intent: result.intent,
+        emergency: result.emergency,
+      };
     },
     {
       params: t.Object({ roomId: t.String() }),
@@ -170,7 +178,8 @@ export const app = new Elysia()
       }),
       detail: {
         tags: ["chat"],
-        summary: "ส่งข้อความหาบอท — response_mode: text | voice",
+        summary:
+          "ส่งข้อความหาบอท — คืน intent (appointment | medication | symptom | smalltalk) และ emergency (null เมื่อไม่มีสัญญาณ)",
       },
     },
   );

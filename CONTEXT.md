@@ -44,6 +44,22 @@ _Avoid_: ภาษาเหนือ (ใช้เป็น synonym ได้ �
 นัดหมายคลินิก mock ของ User (หัวข้อ, หมอ, เวลานัด, สถานที่, สถานะ) — เข้าถึงผ่าน tool calling เท่านั้น มี 2 tools: `get_my_appointments` (อ่าน) และ `book_appointment` (สร้าง) ไม่มียกเลิก/แก้ไข user_id มาจาก JWT เสมอ ไม่รับจาก LLM
 _Avoid_: booking system
 
+**Intent**:
+หัวข้อของข้อความล่าสุดที่ลูกค้าส่งมา มี 4 ค่า — `appointment` (ถามเวลานัดหมอ), `medication` (ถามเรื่องการกินยา), `symptom` (บ่นอาการป่วย), `smalltalk` (คุยเล่นแก้เหงา) แยกโดย LLM รอบแรก temperature 0 แล้วใช้เลือกว่าจะ bind tool ตัวไหนและฉีดคำสั่งอะไรเข้า system prompt แยกไม่สำเร็จเมื่อไหร่ (timeout/parse ไม่ได้/API ล่ม) จะได้ `smalltalk` พร้อม bind tool ครบทุกตัวแทน
+_Avoid_: category, topic (สงวนไว้ให้ Emergency Signal)
+
+**Emergency Signal**:
+ผลการคัดกรองความปลอดภัยจาก `detectEmergency()` — โค้ดล้วน ไม่เรียก LLM รันก่อนทุกอย่างเสมอ คืน `level` (`none`/`warning`/`critical`), `category` (`medical_emergency`/`home_accident`/`medication_error`), `matched` (คำที่จับได้) และ `hotline` `critical` = คำวิกฤต + คำบอกเวลาปัจจุบัน ("ล้มตะกี้") `warning` = คำวิกฤตอย่างเดียว หรือคู่กับคำบอกเวลาในอดีต ("เมื่อปีก่อนลุงล้ม") คำปฏิเสธนำหน้าจะตัดคำวิกฤตทิ้ง ("บ่ได้ล้มเน้อ") ระบบไม่แจ้งเตือนออกนอกตัวเอง — ส่งเป็น field `emergency` ให้ client ตัดสินใจต่อ
+_Avoid_: alert, 1669 trigger (1669 คือเบอร์ ไม่ใช่ชื่อกลไก)
+
+**Safety Fallback**:
+คำตอบสำเร็จรูปที่ใช้เมื่อ LLM ตอบไม่ได้ (โควตาหมด/ล่ม/timeout) เลือกข้อความตาม `level` ของ Emergency Signal เพราะชั้นคัดกรองเป็นโค้ดล้วน จึงยังบอกให้โทร 1669 ได้แม้ไม่มี LLM — request คืน 200 พร้อม field `emergency` ครบเสมอ ไม่ใช่ 500
+_Avoid_: error message
+
+**Medication**:
+ยาที่ลูกค้ากินอยู่ (ชื่อ, ขนาด, กินก่อน/หลังอาหาร, เวลากิน, วิธีกินเป็นกำเมือง, ข้อห้าม, ผลข้างเคียง) — เข้าถึงผ่าน tool `get_my_medications` เท่านั้น มีแต่ tool อ่าน ไม่มี tool เขียน user_id มาจาก JWT เสมอ บอทห้ามแต่งข้อมูลยา ห้ามปรับขนาด ห้ามแนะนำหยุดยา
+_Avoid_: prescription (นี่คือรายการยาที่กินอยู่ ไม่ใช่ใบสั่งยา)
+
 **Mock Login**:
 `POST /auth/login` รับ username อย่างเดียว (ไม่มีรหัสผ่าน) คืน JWT (`@elysiajs/jwt`) — ทุก endpoint อื่นอ่าน user_id จาก token
 _Avoid_: authentication (คำใหญ่เกินจริง — นี่คือ mock)

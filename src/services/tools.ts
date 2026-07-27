@@ -94,3 +94,66 @@ export function buildAppointmentTools(userId: string) {
 
   return [getMyAppointments, bookAppointment];
 }
+
+const TIMING_THAI: Record<string, string> = {
+  before_meal: "ก่อนอาหาร",
+  after_meal: "หลังอาหาร",
+  with_meal: "พร้อมอาหาร",
+  bedtime: "ก่อนนอน",
+  empty_stomach: "ตอนท้องว่าง",
+};
+
+// user_id ผูกจาก JWT เสมอ — LLM ไม่มีสิทธิ์เลือก user
+export function buildMedicationTools(userId: string) {
+  const getMyMedications = tool(
+    async ({ name_filter }) => {
+      const medications = await prisma.medication.findMany({
+        where: {
+          userId,
+          active: true,
+          ...(name_filter
+            ? { name: { contains: name_filter, mode: "insensitive" as const } }
+            : {}),
+        },
+        orderBy: { createdAt: "asc" },
+      });
+      if (medications.length === 0) {
+        return JSON.stringify({
+          medications: [],
+          note: name_filter
+            ? `ไม่พบยาที่ชื่อใกล้เคียง "${name_filter}" ในรายการยาของลูกค้าคนนี้`
+            : "ลูกค้าคนนี้ยังไม่มีข้อมูลยาในระบบ",
+        });
+      }
+      return JSON.stringify({
+        medications: medications.map((m) => ({
+          id: m.id,
+          name: m.name,
+          dosage: m.dosage,
+          timing: m.timing,
+          timing_thai: TIMING_THAI[m.timing] ?? m.timing,
+          times_per_day: m.timesPerDay,
+          time_slots: m.timeSlots,
+          instruction: m.instruction,
+          warnings: m.warnings,
+          side_effects: m.sideEffects,
+        })),
+      });
+    },
+    {
+      name: "get_my_medications",
+      description:
+        "ดูรายการยาที่ลูกค้าคนนี้กินอยู่ พร้อมวิธีกิน เวลากิน ข้อห้าม และผลข้างเคียง ใช้ทุกครั้งที่ลูกค้าถามเรื่องยา เช่น กินก่อนหรือหลังอาหาร กินกี่โมง ลืมกินแล้วทำไง กินคู่กับอะไรได้บ้าง",
+      schema: z.object({
+        name_filter: z
+          .string()
+          .optional()
+          .describe(
+            "ชื่อยาบางส่วนที่ลูกค้าเอ่ยถึง เช่น 'ความดัน' ถ้าลูกค้าถามรวมๆ ไม่ระบุตัวยา ให้เว้นไว้เพื่อดูทุกตัว",
+          ),
+      }),
+    },
+  );
+
+  return [getMyMedications];
+}

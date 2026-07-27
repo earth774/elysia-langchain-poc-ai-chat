@@ -14,6 +14,7 @@ model User {
   createdAt    DateTime      @default(now()) @map("created_at")
   rooms        Room[]
   appointments Appointment[]
+  medications  Medication[]
 
   @@map("users")
 }
@@ -53,4 +54,25 @@ model Appointment {
   user          User     @relation(fields: [userId], references: [id])
 
   @@map("appointments")
+}
+
+model Medication {
+  id          String   @id @default(uuid())
+  userId      String   @map("user_id")
+  name        String
+  dosage      String
+  // before_meal | after_meal | with_meal | bedtime | empty_stomach
+  // เก็บเป็น string ไม่ใช่ enum — POC เพิ่มค่าใหม่ได้โดยไม่ต้อง migrate
+  timing      String
+  timesPerDay Int      @map("times_per_day")
+  timeSlots   String[] @map("time_slots")
+  instruction String
+  warnings    String[]
+  sideEffects String[] @map("side_effects")
+  active      Boolean  @default(true)
+  createdAt   DateTime @default(now()) @map("created_at")
+  user        User     @relation(fields: [userId], references: [id])
+
+  @@index([userId, active])
+  @@map("medications")
 }

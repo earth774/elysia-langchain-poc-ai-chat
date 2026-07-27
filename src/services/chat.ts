@@ -1,4 +1,3 @@
-import { ChatGoogleGenerativeAI } from "@langchain/google-genai";
 import {
   AIMessage,
   BaseMessage,
@@ -7,21 +6,27 @@ import {
   ToolMessage,
 } from "@langchain/core/messages";
 import { prisma } from "../lib/db";
-import { env } from "../lib/env";
+import { createModel } from "../lib/llm";
 import {
   deserializeMessage,
   serializeMessage,
   type StoredMessageDict,
 } from "../lib/messages";
-import { buildAppointmentTools } from "./tools";
 import { buildAudioProxyPath, synthesizeSpeech } from "./botnoi";
+import {
+  detectEmergency,
+  emergencyDirective,
+  safetyFallbackReply,
+  type EmergencySignal,
+} from "./emergency";
+import { classifyIntent, planTurn, type Intent } from "./intent";
+import { updateRoomMetadata } from "./room-metadata";
 
-// gemini-2.5-flash is blocked for new API keys ("no longer available to new users")
-const MODEL = "gemini-3.6-flash";
+export { DEFAULT_ROOM_NAME } from "./room-metadata";
+
 const MAX_TOOL_ROUNDS = 5;
-export const DEFAULT_ROOM_NAME = "แชทใหม่";
 
-function systemPrompt(displayName: string): string {
+function basePrompt(displayName: string): string {
   const today = new Intl.DateTimeFormat("th-TH", {
     dateStyle: "full",
     timeZone: "Asia/Bangkok",
@@ -31,25 +36,26 @@ function systemPrompt(displayName: string): string {
     "กติกาภาษา: ตอบเป็นกำเมืองเสมอ ยกเว้นลูกค้าถามมาเป็นภาษาอื่น (ไทยกลาง อังกฤษ ฯลฯ) ให้ตอบภาษาเดียวกับลูกค้า",
     `ลูกค้าที่คุยอยู่ชื่อ: ${displayName}`,
     `วันนี้คือ ${today} (โซนเวลา Asia/Bangkok)`,
-    "เจ้ามีเครื่องมือดูนัดหมายและจองนัดหมายของลูกค้าคนนี้ ใช้เครื่องมือทุกครั้งที่ถูกถามเรื่องนัด อย่าเดาเอง",
-    "ก่อนจองนัดใหม่ ต้องมี หัวข้อ หมอ วันเวลา ครบ ถ้าไม่ครบให้ถามก่อน จองแล้วให้สรุปรายละเอียดยืนยัน",
-    "ตอบกระชับ อบอุ่น เป็นกันเองแบบคนเมือง",
+    "ลูกค้าส่วนใหญ่เป็นผู้สูงอายุ ตอบกระชับ อบอุ่น เป็นกันเองแบบคนเมือง ใช้คำง่ายๆ",
+    "เจ้าไม่ใช่หมอ ห้ามวินิจฉัยโรค ห้ามสั่งยา",
   ].join("\n");
-}
-
-function createModel() {
-  return new ChatGoogleGenerativeAI({
-    model: MODEL,
-    apiKey: env.googleApiKey,
-    temperature: 0.7,
-  });
 }
 
 export type ChatResult = {
   content: string;
   audioUrl: string | null;
+  intent: Intent;
+  emergency: EmergencySignal | null;
 };
 
+/**
+ * รันหนึ่งเทิร์นของบทสนทนา
+ *
+ * 3 ชั้นก่อนถึง LLM ตัวตอบ:
+ *   1. detectEmergency — โค้ดล้วน จับเคสฉุกเฉินได้แม้ LLM ล่ม
+ *   2. classifyIntent  — LLM รอบแรก แยกหัวข้อ
+ *   3. planTurn        — เลือกเครื่องมือและคำสั่งตามหัวข้อ
+ */
 export async function runChat(params: {
   roomId: string;
   userId: string;
@@ -67,57 +73,92 @@ export async function runChat(params: {
     deserializeMessage(r.message as StoredMessageDict),
   );
 
-  const tools = buildAppointmentTools(userId);
+  // Layer 1 — ชั้นความปลอดภัย รันก่อนเสมอ ไม่พึ่ง LLM
+  const signal = detectEmergency(text);
+
+  // Layer 2 — แยกหัวข้อ
+  const intentResult = await classifyIntent(text, history);
+
+  // Layer 3 — เลือกเครื่องมือและคำสั่ง
+  const plan = planTurn(intentResult, userId);
+  const safety = emergencyDirective(signal);
+
+  const systemPrompt = [basePrompt(userDisplayName), plan.directive, safety]
+    .filter(Boolean)
+    .join("\n");
+
   const toolMap = new Map<string, (args: unknown) => Promise<unknown>>();
-  for (const tl of tools) {
+  for (const tl of plan.tools) {
     const callable = tl as unknown as {
       name: string;
       invoke: (args: unknown) => Promise<unknown>;
     };
     toolMap.set(callable.name, (args) => callable.invoke(args));
   }
-  const model = createModel().bindTools(tools);
+  const base = createModel();
+  const model = plan.tools.length > 0 ? base.bindTools(plan.tools) : base;
 
   const humanMessage = new HumanMessage(text);
   const transcript: BaseMessage[] = [
-    new SystemMessage(systemPrompt(userDisplayName)),
+    new SystemMessage(systemPrompt),
     ...history,
     humanMessage,
   ];
   const newMessages: BaseMessage[] = [humanMessage];
 
-  let ai = (await model.invoke(transcript)) as AIMessage;
-  transcript.push(ai);
-  newMessages.push(ai);
-
-  let rounds = 0;
-  while ((ai.tool_calls?.length ?? 0) > 0 && rounds < MAX_TOOL_ROUNDS) {
-    for (const call of ai.tool_calls ?? []) {
-      const toolImpl = toolMap.get(call.name);
-      let output: string;
-      try {
-        output = toolImpl
-          ? String(await toolImpl(call.args))
-          : JSON.stringify({ error: `unknown tool: ${call.name}` });
-      } catch (e) {
-        output = JSON.stringify({ error: String(e) });
-      }
-      const toolMessage = new ToolMessage({
-        content: output,
-        tool_call_id: call.id ?? "",
-        name: call.name,
-      });
-      transcript.push(toolMessage);
-      newMessages.push(toolMessage);
-    }
+  let ai: AIMessage;
+  let finalText: string;
+  try {
     ai = (await model.invoke(transcript)) as AIMessage;
     transcript.push(ai);
     newMessages.push(ai);
-    rounds++;
+
+    let rounds = 0;
+    while ((ai.tool_calls?.length ?? 0) > 0 && rounds < MAX_TOOL_ROUNDS) {
+      for (const call of ai.tool_calls ?? []) {
+        const toolImpl = toolMap.get(call.name);
+        let output: string;
+        try {
+          output = toolImpl
+            ? String(await toolImpl(call.args))
+            : JSON.stringify({ error: `unknown tool: ${call.name}` });
+        } catch (e) {
+          output = JSON.stringify({ error: String(e) });
+        }
+        const toolMessage = new ToolMessage({
+          content: output,
+          tool_call_id: call.id ?? "",
+          name: call.name,
+        });
+        transcript.push(toolMessage);
+        newMessages.push(toolMessage);
+      }
+      ai = (await model.invoke(transcript)) as AIMessage;
+      transcript.push(ai);
+      newMessages.push(ai);
+      rounds++;
+    }
+
+    finalText =
+      typeof ai.content === "string" ? ai.content : JSON.stringify(ai.content);
+  } catch (e) {
+    // LLM ล่ม / โควตาหมด / timeout — ชั้นคัดกรองยังทำงาน จึงยังเตือน 1669 ได้
+    console.error("LLM reply failed, using safety fallback:", e);
+    finalText = safetyFallbackReply(signal);
+    ai = new AIMessage(finalText);
+    // ทิ้ง message ที่ค้างจากรอบที่ล้มเหลว เก็บแค่คำถามลูกค้ากับคำตอบสำรอง
+    newMessages.length = 1;
+    newMessages.push(ai);
   }
 
-  const finalText =
-    typeof ai.content === "string" ? ai.content : JSON.stringify(ai.content);
+  const emergency = signal.level === "none" ? null : signal;
+
+  // ติดผลการคัดกรองไว้กับข้อความบอท เพื่อให้ดูย้อนหลังได้จากประวัติแชท
+  ai.additional_kwargs = {
+    ...ai.additional_kwargs,
+    intent: intentResult.intent,
+    emergency,
+  };
 
   let audioUrl: string | null = null;
   if (responseMode === "voice" && finalText.trim().length > 0) {
@@ -143,45 +184,5 @@ export async function runChat(params: {
     console.error("room metadata update failed:", e),
   );
 
-  return { content: finalText, audioUrl };
-}
-
-async function updateRoomMetadata(
-  roomId: string,
-  lastQuestion: string,
-  lastAnswer: string,
-): Promise<void> {
-  const room = await prisma.room.findUnique({ where: { id: roomId } });
-  if (!room) return;
-
-  const needsName = room.name === DEFAULT_ROOM_NAME;
-  const model = createModel();
-  const prompt = [
-    "จากบทสนทนาล่าสุดนี้:",
-    `ลูกค้า: ${lastQuestion}`,
-    `บอท: ${lastAnswer.slice(0, 500)}`,
-    room.summary ? `สรุปเดิมของห้อง: ${room.summary}` : "",
-    "ตอบเป็น JSON เท่านั้น ห้ามมีข้อความอื่น รูปแบบ:",
-    `{"name": "ชื่อห้องสั้นๆ ไม่เกิน 6 คำ ภาษาไทย", "summary": "สรุปว่าห้องนี้คุยเรื่องอะไร 1-2 ประโยค ภาษาไทย"}`,
-  ]
-    .filter(Boolean)
-    .join("\n");
-
-  const res = await model.invoke([new HumanMessage(prompt)]);
-  const raw = typeof res.content === "string" ? res.content : "";
-  const jsonText = raw.replace(/```json|```/g, "").trim();
-  let parsed: { name?: string; summary?: string };
-  try {
-    parsed = JSON.parse(jsonText);
-  } catch {
-    return;
-  }
-
-  await prisma.room.update({
-    where: { id: roomId },
-    data: {
-      summary: parsed.summary ?? room.summary,
-      ...(needsName && parsed.name ? { name: parsed.name } : {}),
-    },
-  });
+  return { content: finalText, audioUrl, intent: intentResult.intent, emergency };
 }

@@ -100,6 +100,20 @@ type EmergencySignal = {
 - `warning` → "อาการนี้น่ากังวล ถามอาการเพิ่ม 1-2 ข้อ แนะนำให้ไปพบหมอ ห้ามวินิจฉัย ห้ามสั่งยา ถ้าอาการแย่ลงให้บอกโทร 1669"
 - `none` → ไม่ฉีด
 
+## Safety fallback เมื่อ LLM ตอบไม่ได้
+
+เพิ่มระหว่างลงมือทำ หลังเจอ 429 quota exceeded ของ Gemini free tier ตอนทดสอบ
+
+ถ้าไม่มีชั้นนี้ LLM ล่มเมื่อไหร่ request จะ 500 และสัญญาณฉุกเฉินหายไปทั้งหมด ขัดกับเหตุผลที่วางชั้นคัดกรองไว้หน้าสุดตั้งแต่แรก
+
+`safetyFallbackReply(signal)` คืนข้อความสำเร็จรูปตาม `level`:
+
+- `critical` → บอกให้โทร 1669 ทันที พร้อมสิ่งที่ควรทำระหว่างรอ
+- `warning` → แนะนำให้ไปพบหมอ ถ้าแย่ลงให้โทร 1669
+- `none` → บอกว่าระบบขัดข้องชั่วคราว ไม่พูดถึงอาการหรือ 1669
+
+`runChat` ครอบการเรียก LLM ตัวตอบด้วย try/catch เมื่อพังจะทิ้ง message ที่ค้างจากรอบที่ล้มเหลว เก็บแค่คำถามลูกค้ากับคำตอบสำรอง แล้วคืน 200 พร้อม field `emergency` ครบตามปกติ
+
 ## Layer 2 — Intent classify
 
 ไฟล์: `src/services/intent.ts`
@@ -192,13 +206,14 @@ Seed: ยา 4 ตัวให้ user `somchai` ครอบคลุมทุ�
 - none: "บ่ได้ล้มเน้อ", "พรุ่งนี้ไปหาหมอกี่โมง", "กินข้าวก่อนได้ก่ะ", "ไม่มีอาการอะไร"
 - normalize: "ลล้มมม ต้ากี้" → critical
 
-`src/services/intent.test.ts` เรียก LLM จริงด้วย fixture ชุดเล็ก ข้ามอัตโนมัติเมื่อไม่มี `GOOGLE_API_KEY`
+`src/services/intent.test.ts` — เทส `planTurn` (โค้ดล้วน) รันเสมอ ส่วนเทสที่เรียก LLM จริงต้องตั้ง `RUN_LLM_TESTS=1` เพราะ Gemini free tier จำกัด 20 request ต่อวันต่อโมเดล ถ้าเปิดไว้ตลอด `bun test` สองรอบก็หมดโควตาทั้งวัน
 
 ## ไฟล์ที่แตะ
 
 | ไฟล์ | ทำอะไร |
 |---|---|
-| `src/services/emergency.ts` | ใหม่ — rule engine + directive |
+| `src/lib/llm.ts` | ใหม่ — ที่เดียวที่สร้าง `ChatGoogleGenerativeAI` (เดิมซ้ำอยู่ใน `chat.ts`) |
+| `src/services/emergency.ts` | ใหม่ — rule engine + directive + safety fallback |
 | `src/services/emergency.test.ts` | ใหม่ |
 | `src/services/intent.ts` | ใหม่ — classify + turn plan |
 | `src/services/intent.test.ts` | ใหม่ |
